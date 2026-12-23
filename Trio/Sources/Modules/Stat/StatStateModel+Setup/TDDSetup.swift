@@ -8,6 +8,8 @@ struct TDDStats: Identifiable {
     let date: Date
     /// Total insulin in units
     let amount: Double
+    /// Bolus part of `amount`, when stored
+    var bolus: Double? = nil
 }
 
 extension Stat.StateModel {
@@ -25,7 +27,7 @@ extension Stat.StateModel {
                 // Initially calculate and cache daily averages
                 await calculateAndCacheTDDAverages()
             } catch {
-                debug(.default, "\(DebuggingIdentifiers.failed) failed fetching TDD stats: \(error)")
+                warning(.ui, "Fetching total daily dose statistics failed", error: error)
             }
         }
     }
@@ -264,6 +266,19 @@ extension Stat.StateModel {
             // Convert duration from minutes to hours for insulin calculation
             let durationInHours = actualDurationInMinutes / 60.0
 
+            // A finalized row reports what the pump actually delivered (suspensions and
+            // pulse quantization included), so spread that total over the unsuspended
+            // time; the bars then sum to it instead of to rate x duration.
+            let unsuspendedHours = calculateEffectiveDuration(
+                from: timestamp,
+                to: timestamp.addingTimeInterval(durationInHours * 3600),
+                suspendResumePairs: suspendResumePairs
+            )
+            var effectiveRate = rate
+            if let delivered = tempBasal.deliveredUnits?.doubleValue, unsuspendedHours > 0 {
+                effectiveRate = delivered / unsuspendedHours
+            }
+
             // MARK: Distribute Insulin Across Hours
 
             // Handle temp basals that span multiple hours by distributing insulin appropriately
@@ -271,7 +286,7 @@ extension Stat.StateModel {
             distributeInsulinAcrossHours(
                 startTime: timestamp,
                 durationInHours: durationInHours,
-                rate: rate,
+                rate: effectiveRate,
                 suspendResumePairs: suspendResumePairs,
                 insulinByHour: &insulinByHour,
                 calendar: calendar
@@ -493,7 +508,8 @@ extension Stat.StateModel {
                 // Create TDDStats with the day's date and the total insulin amount
                 return TDDStats(
                     date: dayDate,
-                    amount: total
+                    amount: total,
+                    bolus: lastEntry.bolus?.doubleValue
                 )
             } else {
                 // Fallback if no valid entry exists for this day

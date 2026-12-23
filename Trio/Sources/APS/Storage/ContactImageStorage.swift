@@ -62,12 +62,14 @@ final class BaseContactImageStorage: ContactImageStorage, Injectable {
                         secondaryFontSize: ContactImageEntry.FontSize(rawValue: Int(entry.fontSizeSecondary)) ?? .small,
                         fontWeight: Font.Weight.fromString(entry.fontWeight ?? "regular"),
                         fontWidth: Font.Width.fromString(entry.fontWidth ?? "standard"),
+                        bobbleShowMinutesAgo: entry.bobbleShowMinutesAgo,
+                        bobbleShowDelta: entry.bobbleShowDelta,
                         managedObjectID: entry.objectID
                     )
                 }
             }
         } catch {
-            debug(.default, "\(DebuggingIdentifiers.failed) Error fetching contact image entries: \(error)")
+            warning(.storage, "Fetching contact image entries failed", error: error)
             return []
         }
     }
@@ -102,14 +104,14 @@ final class BaseContactImageStorage: ContactImageStorage, Injectable {
             newContactImageEntry.fontSizeSecondary = Int16(contactImageEntry.secondaryFontSize.rawValue)
             newContactImageEntry.fontWidth = contactImageEntry.fontWidth.asString
             newContactImageEntry.fontWeight = contactImageEntry.fontWeight.asString
+            newContactImageEntry.bobbleShowMinutesAgo = contactImageEntry.bobbleShowMinutesAgo
+            newContactImageEntry.bobbleShowDelta = contactImageEntry.bobbleShowDelta
 
             do {
                 guard context.hasChanges else { return }
                 try context.save()
             } catch let error as NSError {
-                debugPrint(
-                    "\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to save Contact Trick Entry to Core Data with error: \(error.userInfo)"
-                )
+                warning(.storage, "Saving contact image entry failed", error: error)
             }
         }
     }
@@ -146,18 +148,16 @@ final class BaseContactImageStorage: ContactImageStorage, Injectable {
                     existingEntry.fontSizeSecondary = Int16(contactImageEntry.secondaryFontSize.rawValue)
                     existingEntry.fontWeight = contactImageEntry.fontWeight.asString
                     existingEntry.fontWidth = contactImageEntry.fontWidth.asString
+                    existingEntry.bobbleShowMinutesAgo = contactImageEntry.bobbleShowMinutesAgo
+                    existingEntry.bobbleShowDelta = contactImageEntry.bobbleShowDelta
 
                     guard context.hasChanges else { return }
                     try context.save()
                 } else {
-                    debugPrint(
-                        "\(DebuggingIdentifiers.failed) \(#file) \(#function) No matching Contact Trick Entry found to update."
-                    )
+                    warning(.storage, "Contact image entry to update not found")
                 }
             } catch let error as NSError {
-                debugPrint(
-                    "\(DebuggingIdentifiers.failed) \(#file) \(#function) Failed to update Contact Trick Entry with error: \(error.userInfo)"
-                )
+                warning(.storage, "Updating contact image entry failed", error: error)
             }
         }
     }

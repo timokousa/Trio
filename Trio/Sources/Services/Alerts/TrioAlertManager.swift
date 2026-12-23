@@ -5,6 +5,18 @@ import Swinject
 import UIKit
 import UserNotifications
 
+extension LoopKit.Alert {
+    /// Critical alerts pierce the snooze/mute window, and so does the meal-time reminder: the
+    /// user armed it explicitly, so a snooze started before arming must not swallow it. Shared by
+    /// every snooze/mute gate (`issueAlert`, the modal scheduler's fire timer, the snooze-clear
+    /// paths, and cold-start replay) so they can't drift out of sync with each other.
+    static func piercesSnooze(level: InterruptionLevel, identifier: Identifier) -> Bool {
+        level == .critical || identifier == .mealTimeReminderEat
+    }
+
+    var piercesSnooze: Bool { Self.piercesSnooze(level: interruptionLevel, identifier: identifier) }
+}
+
 protocol TrioAlertManager: AnyObject {
     func issueAlert(_ alert: Alert)
     func retractAlert(identifier: Alert.Identifier)
@@ -56,9 +68,16 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
     /// is `@MainActor` (its `MPVolumeView` + `Timer` members require main),
     /// but `BaseTrioAlertManager.init` runs on the Swinject resolve thread.
     @MainActor private var criticalAudioPlayer: CriticalAlertAudioPlayer?
+    /// The alert `criticalAudioPlayer` is sounding for. Retracting or
+    /// acknowledging any other alert must leave the audio running.
+    @MainActor private var criticalAudioOwner: Alert.Identifier?
     /// Preferred audible channel on iOS 26+. Falls back to `criticalAudioPlayer`
     /// when AlarmKit is unavailable or the user hasn't authorized it.
     @MainActor private var alarmScheduler: CriticalAlertAlarmScheduler?
+    /// Mirror of `CriticalAlertAlarmScheduler.isAuthorizedAndAvailable`, read
+    /// off the main actor so `issueAlert` can decide synchronously whether
+    /// AlarmKit will sound this alert.
+    private var alarmKitAvailable = false
 
     let modalScheduler: TrioModalAlertScheduler
     private let userNotificationScheduler: TrioUserNotificationAlertScheduler
@@ -92,12 +111,23 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
             muter.mute(for: until.timeIntervalSinceNow)
         }
 
+        // Seed AlarmKit availability now; `didBecomeActive` refreshes it later.
+        // Without this an alarm firing before the first foreground would get
+        // both the notification sound and the AlarmKit alarm.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if alarmScheduler == nil { alarmScheduler = CriticalAlertAlarmScheduler() }
+            alarmKitAvailable = alarmScheduler?.isAuthorizedAndAvailable ?? false
+        }
+
         // AlarmKit's Stop button runs an AppIntent in a fresh process slice
         // with no reference to this manager, so it routes through the shared
         // bridge. Register here; taps queued before this point are flushed.
         Task { @MainActor [weak self] in
+            // Stopping an AlarmKit alarm is a dismissal like any other, so it
+            // snoozes rather than silencing the alarm for the whole excursion.
             CriticalAlertAcknowledgementBridge.shared.setHandler { identifier in
-                self?.handleAcknowledgement(identifier: identifier)
+                self?.requestSnooze(identifier: identifier, duration: BaseTrioAlertManager.quickSnooze)
             }
         }
 
@@ -114,6 +144,12 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
     }
 
     @objc private func reconcileBannersWithDeliveredNotifications() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if alarmScheduler == nil { alarmScheduler = CriticalAlertAlarmScheduler() }
+            alarmKitAvailable = alarmScheduler?.isAuthorizedAndAvailable ?? false
+        }
+
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { [weak self] settings in
             // Without authorization nothing is ever "delivered", so a missing
@@ -142,7 +178,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
                             // The notification is gone from Notification Center —
                             // same gesture as swiping it away, so treat it as a
                             // dismissal: ack (history + device) + 15-min snooze.
-                            self.requestSnooze(identifier: identifier, duration: 15 * 60)
+                            self.requestSnooze(identifier: identifier, duration: Self.quickSnooze)
                             self.modalScheduler.unschedule(identifier: identifier)
                         }
                     }
@@ -169,28 +205,38 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
             // AlarmKit pierces silent/Focus and survives app suspension.
             if alarmScheduler == nil { alarmScheduler = CriticalAlertAlarmScheduler() }
             let scheduled = alarmScheduler?.scheduleAlarm(for: alert) { [weak self] in
-                Task { @MainActor in self?.playAudioFallback(soundNamed: soundName) }
+                Task { @MainActor in self?.playAudioFallback(soundNamed: soundName, for: alert.identifier) }
             } ?? false
             guard !scheduled else { return }
             // Fallback: in-process audio. Only sounds while Trio is running.
-            playAudioFallback(soundNamed: soundName)
+            playAudioFallback(soundNamed: soundName, for: alert.identifier)
         }
     }
 
-    @MainActor private func playAudioFallback(soundNamed soundName: String) {
+    @MainActor private func playAudioFallback(soundNamed soundName: String, for identifier: Alert.Identifier) {
         if criticalAudioPlayer == nil { criticalAudioPlayer = CriticalAlertAudioPlayer() }
+        criticalAudioOwner = identifier
         criticalAudioPlayer?.play(soundNamed: soundName)
+    }
+
+    @MainActor private func stopCriticalAudio(for identifier: Alert.Identifier) {
+        guard criticalAudioOwner == identifier else { return }
+        criticalAudioOwner = nil
+        criticalAudioPlayer?.stop()
     }
 
     // MARK: - Issue / Retract
 
     func issueAlert(_ alert: Alert) {
-        debug(
-            .service,
-            "TrioAlertManager.issueAlert \(alert.identifier.value) level=\(alert.interruptionLevel)"
-        )
+        info(.alerts, "Alert \(alert.identifier.value) issued, level \(alert.interruptionLevel)")
 
         let now = Date()
+        let fireDate: Date
+        switch alert.trigger {
+        case .immediate: fireDate = now
+        case let .delayed(interval),
+             let .repeating(interval): fireDate = now.addingTimeInterval(interval)
+        }
 
         // Catalog-known alerts (pump, CGM lifecycle, Trio algorithm) get the
         // user's Device Alarms tier config applied — tone, Play Sound,
@@ -205,17 +251,14 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
             guard let tier = DeviceAlertSeverity(level: entry.interruptionLevel) else { return }
 
             // Per-tier snooze. Critical tier ignores snooze.
-            if tier != .critical, DeviceAlertsStore.shared.isTierSnoozed(tier, at: now) {
-                debug(.service, "TrioAlertManager dropped \(alert.identifier.value): tier \(tier) snoozed")
+            if tier != .critical, DeviceAlertsStore.shared.isTierSnoozed(tier, at: fireDate) {
+                debug(.alerts, "Alert \(alert.identifier.value) dropped, tier \(tier) snoozed")
                 return
             }
             // nil = every variant in the tier disabled, user opted out.
             let isNight = GlucoseAlertsStore.shared.configuration.isNight(at: now)
             guard let config = DeviceAlertsStore.shared.config(for: tier, at: now, isNight: isNight) else {
-                debug(
-                    .service,
-                    "TrioAlertManager dropped \(alert.identifier.value): all variants in tier \(tier) disabled"
-                )
+                debug(.alerts, "Alert \(alert.identifier.value) dropped, all variants in tier \(tier) disabled")
                 return
             }
             effective = Self.applyDeviceSeverityConfig(config, entry: entry, to: alert)
@@ -223,27 +266,35 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
             effective = alert
         }
 
-        // Critical alerts pierce the snooze/mute window. Everything else is
-        // suppressed entirely while muted (no modal, no UN sound, no critical
-        // audio fallback).
-        if effective.interruptionLevel != .critical, muter.shouldMute(at: now) {
-            debug(.service, "TrioAlertManager muted \(effective.identifier.value) (snooze window active)")
+        // Everything that doesn't pierce the snooze/mute window is suppressed entirely while
+        // muted (no modal, no UN sound, no critical audio fallback).
+        let piercesSnooze = effective.piercesSnooze
+        if !piercesSnooze, muter.shouldMute(at: fireDate) {
+            debug(.alerts, "Alert \(effective.identifier.value) muted, snooze window active")
             return
         }
         guard throttler.shouldDeliver(effective) else {
-            debug(.service, "TrioAlertManager throttled \(effective.identifier.value)")
+            debug(.alerts, "Alert \(effective.identifier.value) throttled")
             return
         }
         queue.async {
             self.liveAlerts[effective.identifier] = effective
         }
         recordIssued(effective)
-        let muted = muter.shouldMute(at: now)
+        // Snooze-piercing alerts keep their sound while the window is active.
+        let muted = piercesSnooze ? false : muter.shouldMute(at: now)
         modalScheduler.schedule(effective)
+        // AlarmKit sounds critical alerts itself; posting the notification with
+        // a sound too would play the tone twice, at once.
+        let alarmKitWillSound = alarmKitAvailable
+            && effective.interruptionLevel == .critical
+            && effective.sound?.filename != nil
+            && !muted
         userNotificationScheduler.schedule(
             effective,
             muted: muted,
-            soundURL: soundLoader.url(for: effective)
+            soundURL: soundLoader.url(for: effective),
+            silenced: alarmKitWillSound
         )
         // `.delayed`/`.repeating` alerts start their audio when the timer
         // fires (`alertDidFire`), not now — this is only their arm time.
@@ -284,7 +335,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
         userNotificationScheduler.unschedule(identifier: identifier)
         throttler.reset(identifier: identifier)
         Task { @MainActor in
-            criticalAudioPlayer?.stop()
+            stopCriticalAudio(for: identifier)
             alarmScheduler?.cancelAlarm(for: identifier)
         }
         alertHistoryStorage.removeAlert(identifier: identifier.alertIdentifier)
@@ -308,7 +359,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
                 isMuted: muted
             ) {
             case let .replay(alert):
-                debug(.service, "TrioAlertManager replaying \(alert.identifier.value)")
+                debug(.alerts, "Alert \(alert.identifier.value) replayed after launch")
                 queue.async { self.liveAlerts[alert.identifier] = alert }
                 modalScheduler.schedule(alert)
             case .acknowledgeSilently:
@@ -325,7 +376,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
         modalScheduler.unschedule(identifier: identifier)
         userNotificationScheduler.unschedule(identifier: identifier)
         Task { @MainActor in
-            criticalAudioPlayer?.stop()
+            stopCriticalAudio(for: identifier)
             alarmScheduler?.cancelAlarm(for: identifier)
         }
         // All matching entries — replay + a genuine re-issue can coexist.
@@ -347,11 +398,23 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
     private func acknowledgeOnDevice(identifier: Alert.Identifier) {
         guard let responder = queue.sync(execute: { responders[identifier.managerIdentifier]?.ref as? AlertResponder })
         else { return }
-        responder.acknowledgeAlert(alertIdentifier: identifier.alertIdentifier) { error in
-            if let error = error {
-                debug(.service, "AlertManager ack failed for \(identifier.value): \(error)")
+        Task {
+            do {
+                try await responder.acknowledgeAlert(alertIdentifier: identifier.alertIdentifier)
+            } catch {
+                warning(.alerts, "Acknowledging alert \(identifier.value) on device failed", error: error)
             }
         }
+    }
+
+    /// What a dismissal buys when the user didn't name a duration.
+    static let quickSnooze: TimeInterval = NotificationResponseAction.snooze15.duration
+
+    /// How long a notification response snoozes for: the action's own
+    /// duration if the user picked one, the quick 15 minutes for a swipe, a
+    /// tap or OK. Extracted for unit testing.
+    static func snoozeDuration(forActionIdentifier actionIdentifier: String) -> TimeInterval {
+        NotificationResponseAction(rawValue: actionIdentifier)?.duration ?? quickSnooze
     }
 
     func handleNotificationResponse(_ response: UNNotificationResponse) {
@@ -362,15 +425,17 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
         else { return }
         let identifier = Alert.Identifier(managerIdentifier: managerId, alertIdentifier: alertId)
 
-        // Swipe = 15-min snooze (mirrors the in-app banner's swipe-up).
-        // Tap and action buttons keep the full-ack path.
-        if response.actionIdentifier == UNNotificationDismissActionIdentifier {
-            modalScheduler.snooze(identifier: identifier, duration: 15 * 60)
-            userNotificationScheduler.unschedule(identifier: identifier)
-            return
-        }
-
-        handleAcknowledgement(identifier: identifier)
+        // Clearing an alert is always a snooze, never a permanent dismissal:
+        // the chosen duration if the user picked one, the quick 15 minutes for
+        // a swipe, a tap or the OK button. The in-app banner already works
+        // this way; only the notification didn't, so acknowledging a High
+        // meant never hearing it again for that whole excursion.
+        //
+        // The snooze path acknowledges too, so history and the issuing device
+        // still see the user's response.
+        let duration = Self.snoozeDuration(forActionIdentifier: response.actionIdentifier)
+        modalScheduler.snooze(identifier: identifier, duration: duration)
+        userNotificationScheduler.unschedule(identifier: identifier)
     }
 
     func acknowledgeAllOutstanding() {
@@ -384,18 +449,54 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
         }
     }
 
+    /// Mirrors `Alert.piercesSnooze` for the raw `UserNotifications` requests this clears:
+    /// identifiers are compared against `Alert.Identifier.value`, the string a request is
+    /// actually scheduled under (see `TrioUserNotificationAlertScheduler.makeRequest`).
+    private func clearsOnSnooze(interruptionLevel: UNNotificationInterruptionLevel, identifier: String) -> Bool {
+        interruptionLevel != .critical && identifier != Alert.Identifier.mealTimeReminderEat.value
+    }
+
+    private func clearPendingNonCriticalNotificationsAndWait() async {
+        await withCheckedContinuation { continuation in
+            let center = UNUserNotificationCenter.current()
+            center.getPendingNotificationRequests { requests in
+                let ids = requests
+                    .filter { self.clearsOnSnooze(interruptionLevel: $0.content.interruptionLevel, identifier: $0.identifier) }
+                    .map(\.identifier)
+                if !ids.isEmpty { center.removePendingNotificationRequests(withIdentifiers: ids) }
+                center.getDeliveredNotifications { delivered in
+                    let ids = delivered
+                        .filter {
+                            self.clearsOnSnooze(
+                                interruptionLevel: $0.request.content.interruptionLevel,
+                                identifier: $0.request.identifier
+                            )
+                        }
+                        .map(\.request.identifier)
+                    if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     func clearPendingNonCriticalNotifications() {
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { requests in
             let ids = requests
-                .filter { $0.content.interruptionLevel != .critical }
+                .filter { self.clearsOnSnooze(interruptionLevel: $0.content.interruptionLevel, identifier: $0.identifier) }
                 .map(\.identifier)
             guard !ids.isEmpty else { return }
             center.removePendingNotificationRequests(withIdentifiers: ids)
         }
         center.getDeliveredNotifications { delivered in
             let ids = delivered
-                .filter { $0.request.content.interruptionLevel != .critical }
+                .filter {
+                    self.clearsOnSnooze(
+                        interruptionLevel: $0.request.content.interruptionLevel,
+                        identifier: $0.request.identifier
+                    )
+                }
                 .map(\.request.identifier)
             guard !ids.isEmpty else { return }
             center.removeDeliveredNotifications(withIdentifiers: ids)
@@ -420,7 +521,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
 
         if duration > 0 {
             muter.mute(for: duration)
-            clearPendingNonCriticalNotifications()
+            await clearPendingNonCriticalNotificationsAndWait()
             modalScheduler.clearNonCriticalBanners()
         } else {
             muter.unmute()
@@ -474,25 +575,49 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
     }
 }
 
+/// What a dismissal snoozes. Never global: that's only the Snooze screen / Watch.
+enum DismissalSnoozeScope: Equatable {
+    case acknowledgeOnly
+    case glucoseType(GlucoseAlertType)
+    case deviceTier(DeviceAlertSeverity)
+}
+
 extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAlertResponder {
+    /// Critical, escalation-step and uncatalogued alerts are only acknowledged.
+    static func dismissalSnoozeScope(for identifier: Alert.Identifier) -> DismissalSnoozeScope {
+        if let glucoseType = GlucoseAlertType(slug: identifier.alertIdentifier) {
+            return .glucoseType(glucoseType)
+        }
+        guard let entry = AlertCatalogRegistry.lookup(identifier),
+              let tier = DeviceAlertSeverity(level: entry.interruptionLevel),
+              tier != .critical,
+              !entry.concept.isEscalationStep
+        else { return .acknowledgeOnly }
+        return .deviceTier(tier)
+    }
+
     func requestSnooze(identifier: Alert.Identifier, duration: TimeInterval) {
         // Dismissal is the user's response — full ack (history + device) first.
         handleAcknowledgement(identifier: identifier)
         let untilDate = duration > 0 ? Date().addingTimeInterval(duration) : .distantPast
-        if let glucoseType = GlucoseAlertType(slug: identifier.alertIdentifier) {
+        switch Self.dismissalSnoozeScope(for: identifier) {
+        case .acknowledgeOnly:
+            return
+        case let .glucoseType(glucoseType):
+            // Per-type snooze for glucose alarms — the coordinator stamps
+            // `snoozedUntil` on every matching alarm AND retracts each of
+            // their in-flight alerts, so a stacked deck of multiple lows
+            // dismisses together rather than one card at a time.
             broadcaster.notify(GlucoseSnoozeObserver.self, on: .main) { (observer: GlucoseSnoozeObserver) in
                 observer.snoozeGlucoseType(glucoseType, until: untilDate)
             }
-        } else if let entry = AlertCatalogRegistry.lookup(identifier),
-                  let tier = DeviceAlertSeverity(level: entry.interruptionLevel),
-                  tier != .critical
-        {
+        case let .deviceTier(tier):
+            // Per-tier snooze for device alarms — mirrors the glucose
+            // behavior. Records the tier snooze on `DeviceAlertsStore`,
+            // dismisses every in-flight alert in this tier so any
+            // stacked siblings dismiss together.
             DeviceAlertsStore.shared.snoozeTier(tier, until: untilDate)
             dismissAlertsInTier(tier, excluding: identifier)
-        } else {
-            Task { @MainActor [weak self] in
-                await self?.applySnooze(for: duration)
-            }
         }
     }
 
@@ -504,6 +629,7 @@ extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAle
             liveAlerts.compactMap { id, _ in
                 guard id != excluding,
                       let entry = AlertCatalogRegistry.lookup(id),
+                      !entry.concept.isEscalationStep,
                       DeviceAlertSeverity(level: entry.interruptionLevel) == tier
                 else { return nil }
                 return id
@@ -514,8 +640,7 @@ extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAle
         }
     }
 
-    /// Convenience for the UN-action / Watch / Snooze-module paths that
-    /// don't have an originating alert identifier — they all want global.
+    /// Global snooze for the Snooze screen / Watch; never reached by dismissal.
     func requestSnooze(duration: TimeInterval) {
         Task { @MainActor [weak self] in
             await self?.applySnooze(for: duration)
@@ -552,13 +677,6 @@ enum AlertUserInfoKey: String {
 final class AlertMuter: ObservableObject {
     @Published private(set) var startDate: Date?
     @Published private(set) var duration: TimeInterval = 0
-
-    static let allowedDurations: [TimeInterval] = [
-        30 * 60,
-        60 * 60,
-        2 * 60 * 60,
-        4 * 60 * 60
-    ]
 
     func mute(for duration: TimeInterval, from start: Date = Date()) {
         startDate = start

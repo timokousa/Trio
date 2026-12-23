@@ -19,6 +19,7 @@ extension Onboarding {
         @ObservationIgnored @Injected() var notificationsManager: UserNotificationsManager!
         @ObservationIgnored @Injected() var bluetoothManager: BluetoothStateManager!
         @ObservationIgnored @Injected() var apsManager: APSManager!
+        @ObservationIgnored @Injected() var therapyProfileManager: TherapyProfileManager!
 
         private let settingsProvider = PickerSettingsProvider.shared
 
@@ -49,7 +50,7 @@ extension Onboarding {
 
                 // Expect exactly 2 entries: "logs" and the preferences file
                 guard contents.count == 2 else {
-                    debug(.default, "Trio install is not fresh; returning user.")
+                    debug(.settings, "Existing install")
                     return false
                 }
 
@@ -58,12 +59,12 @@ extension Onboarding {
                 let actualSet = Set(contents)
 
                 let isFreshInstall = expectedSet == actualSet
-                debug(.default, "Trio install is fresh; new user.")
+                debug(.settings, isFreshInstall ? "Fresh install" : "Existing install")
 
                 return isFreshInstall
 
             } catch {
-                debug(.default, "Cannot determine Initial Build State. Failed to read documents directory: \(error)")
+                warning(.settings, "Reading documents directory to detect a fresh install failed", error: error)
                 return false
             }
         }
@@ -80,8 +81,14 @@ extension Onboarding {
         var isConnectedToNS: Bool = false
         var nightscoutImportError: NightscoutImportError?
         var nightscoutImportStatus: ImportStatus = .none
+        /// The profiles of the imported Nightscout profile document, stored when onboarding completes.
+        @ObservationIgnored var importedTherapyProfiles: NightscoutProfileImport?
+        var skippedImportedProfiles: [NightscoutProfileImport.Skipped] = []
+        /// Moves on from the import step once the skipped profiles are acknowledged.
+        @ObservationIgnored var continueAfterImport: (() -> Void)?
         var isUploadEnabled: Bool = true
         var uploadGlucose: Bool = true
+        var uploadCGMSensorStates: Bool = true
 
         // MARK: - Units and Pump Omboarding Option
 
@@ -117,11 +124,10 @@ extension Onboarding {
 
         // MARK: - Carb Ratio
 
-        let carbRatioPickerSetting = PickerSetting(value: 30, step: 0.1, min: 1, max: 50, type: .gram)
         var carbRatioItems: [CarbRatioEditor.Item] = []
         var initialCarbRatioItems: [CarbRatioEditor.Item] = []
         var carbRatioTimeValues: [TimeInterval] { sharedTimeValues }
-        var carbRatioRateValues: [Decimal] { settingsProvider.generatePickerValues(from: carbRatioPickerSetting, units: units) }
+        var carbRatioRateValues: [Decimal] { TherapyProfileLimits.carbRatio.values }
 
         // MARK: - Basal Profile
 
@@ -146,7 +152,7 @@ extension Onboarding {
 
         // MARK: - Insulin Sensitivity Factor (ISF)
 
-        var sensitivityPickerSetting = PickerSetting(value: 200, step: 1, min: 9, max: 540, type: .glucose)
+        var sensitivityPickerSetting = TherapyProfileLimits.sensitivity.glucosePickerSetting(value: 200)
         var isfItems: [ISFEditor.Item] = []
         var initialISFItems: [ISFEditor.Item] = []
         var isfTimeValues: [TimeInterval] { sharedTimeValues }
@@ -154,7 +160,7 @@ extension Onboarding {
 
         // MARK: - Glucose Targets
 
-        let letTargetPickerSetting = PickerSetting(value: 110, step: 1, min: 72, max: 180, type: .glucose)
+        let letTargetPickerSetting = TherapyProfileLimits.target.glucosePickerSetting(value: 110)
         var targetItems: [TargetsEditor.Item] = []
         var initialTargetItems: [TargetsEditor.Item] = []
         var targetTimeValues: [TimeInterval] { sharedTimeValues }
@@ -313,7 +319,7 @@ extension Onboarding {
                 let newTimeIndex = closestIndex(for: originalTime, in: basalProfileTimeValues)
 
                 if safeRateIndex != item.rateIndex {
-                    debug(.default, "⚠️ rateIndex \(item.rateIndex) out of bounds; clamped to \(safeRateIndex)")
+                    warning(.settings, "Basal rate index \(item.rateIndex) out of range, clamped to \(safeRateIndex)")
                 }
 
                 return BasalProfileEditor.Item(rateIndex: newRateIndex, timeIndex: newTimeIndex)
@@ -368,6 +374,50 @@ extension Onboarding {
             }
 
             initialISFItems = isfItems.map { ISFEditor.Item(rateIndex: $0.rateIndex, timeIndex: $0.timeIndex) }
+        }
+
+        /// Total insulin a basal schedule delivers over 24 hours.
+        /// - Parameter segments: `(start minute of day, rate in U/hr)`, in any order.
+        static func totalDailyBasal(segments: [(startMinutes: Int, rate: Decimal)]) -> Decimal {
+            let sorted = segments.sorted { $0.startMinutes < $1.startMinutes }
+            guard !sorted.isEmpty else { return 0 }
+
+            return sorted.enumerated().reduce(Decimal(0)) { total, element in
+                let (index, segment) = element
+                let end = index + 1 < sorted.count ? sorted[index + 1].startMinutes : 24 * 60
+                let minutes = end - segment.startMinutes
+                guard minutes > 0 else { return total }
+                return total + segment.rate * Decimal(minutes) / 60
+            }
+        }
+
+        /// Starting Max IOB for a new user: a third of their total daily basal, snapped to the picker's step.
+        static func suggestedMaxIOB(totalDailyBasal: Decimal, setting: PickerSetting) -> Decimal {
+            let suggestion = totalDailyBasal / 3
+            guard setting.step > 0 else { return suggestion.clamp(to: setting) }
+            let steps = rounded(suggestion / setting.step, scale: 0, roundingMode: .plain)
+            return (steps * setting.step).clamp(to: setting)
+        }
+
+        /// Seeds Max IOB from the entered basal schedule when the user first reaches delivery limits.
+        /// Runs there, not in `subscribe()`: a fresh install has no basal profile yet at that point.
+        func seedMaxIOBIfUnset() {
+            guard maxIOB <= 0 else { return }
+            maxIOB = Self.suggestedMaxIOB(
+                totalDailyBasal: totalDailyBasal(),
+                setting: settingsProvider.settings.maxIOB
+            )
+        }
+
+        /// Total insulin the entered basal profile delivers over 24 hours.
+        func totalDailyBasal() -> Decimal {
+            let segments = basalProfileItems.compactMap { item -> (startMinutes: Int, rate: Decimal)? in
+                guard item.timeIndex >= 0, item.timeIndex < basalProfileTimeValues.count,
+                      item.rateIndex >= 0, item.rateIndex < basalProfileRateValues.count
+                else { return nil }
+                return (Int(basalProfileTimeValues[item.timeIndex] / 60), basalProfileRateValues[item.rateIndex])
+            }
+            return Self.totalDailyBasal(segments: segments)
         }
 
         /// Loads delivery limit settings (Units, Max IOB, Max COB, Max Bolus, Max Basal) from the provider.
@@ -654,6 +704,23 @@ extension Onboarding {
             saveBasalProfile()
             saveCarbRatios()
             saveISFValues()
+            saveImportedTherapyProfiles()
+        }
+
+        /// Stores the profiles imported from Nightscout. The active one holds the therapy settings saved above.
+        func saveImportedTherapyProfiles() {
+            guard nightscoutImportOption == .useImport, let imported = importedTherapyProfiles else { return }
+            Task {
+                do {
+                    try await therapyProfileManager.replaceProfiles(
+                        imported.profiles,
+                        activeProfileName: imported.activeProfileName,
+                        scheduledSwitches: imported.scheduledSwitches
+                    )
+                } catch {
+                    warning(.settings, "Storing the therapy profiles imported from Nightscout failed", error: error)
+                }
+            }
         }
 
         /// Applies the selected glucose units to the app's settings.
@@ -664,6 +731,7 @@ extension Onboarding {
             if nightscoutSetupOption == .setupNightscout {
                 settingsCopy.isUploadEnabled = isUploadEnabled
                 settingsCopy.uploadGlucose = uploadGlucose
+                settingsCopy.uploadCGMSensorStates = uploadCGMSensorStates
             }
 
             // ensure existing values cannot exceed new guardrails

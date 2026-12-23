@@ -233,17 +233,17 @@ struct PopupView: View {
             GridRow {
                 Text("(")
                     .operatorStyle()
-                Text(state.units == .mmolL ? state.currentBG.formattedAsMmolL : state.currentBG.description)
+                Text(state.currentBG.formatted(for: state.units))
                     .valueStyle()
                 Text("−")
                     .operatorStyle()
-                Text(state.units == .mmolL ? state.target.formattedAsMmolL : state.target.description)
+                Text(state.target.formatted(for: state.units))
                     .valueStyle()
                 Text(")")
                     .operatorStyle()
                 Text("/")
                     .operatorStyle()
-                Text(state.units == .mmolL ? state.isf.formattedAsMmolL : state.isf.description)
+                Text(state.isf.formattedISF(for: state.units))
                     .valueStyle()
                 Text("=")
                     .operatorStyle()
@@ -462,11 +462,11 @@ struct PopupView: View {
 
             // Row 2: The delta calculation formula
             GridRow {
-                Text(state.units == .mmolL ? state.deltaBG.formattedAsMmolL : state.deltaBG.description)
+                Text(state.deltaBG.formattedDelta(for: state.units))
                     .valueStyle()
                 Text("/")
                     .operatorStyle()
-                Text(state.units == .mmolL ? state.isf.formattedAsMmolL : state.isf.description)
+                Text(state.isf.formattedISF(for: state.units))
                     .valueStyle()
                 Text("=")
                     .operatorStyle()
@@ -583,11 +583,11 @@ struct PopupView: View {
 
             // Row 2: The super bolus calculation formula.
             GridRow {
-                Text("\(state.currentBasal)")
+                Text(state.currentBasal.formatted(.insulin))
                     .valueStyle()
                 Text("×")
                     .operatorStyle()
-                Text((100 * state.sweetMealFactor).formatted() + " %")
+                Text(state.sweetMealFactor.formatted(.wholePercent))
                     .valueStyle()
                 Text("=").operatorStyle()
                     .frame(idealWidth: 10, maxWidth: .infinity, alignment: .trailing)
@@ -633,7 +633,7 @@ struct PopupView: View {
                         .valueStyle()
                     Text("×")
                         .operatorStyle()
-                    Text((100 * state.fraction).formatted() + " %")
+                    Text(state.fraction.formatted(.wholePercent))
                         .valueStyle()
                     Text("=")
                         .operatorStyle()
@@ -672,11 +672,11 @@ struct PopupView: View {
                     Text(insulinFormatter(state.wholeCalc)).valueStyle()
                     Text("×")
                         .operatorStyle()
-                    Text((100 * state.fraction).formatted() + " %")
+                    Text(state.fraction.formatted(.wholePercent))
                         .valueStyle()
                     Text("×")
                         .operatorStyle()
-                    Text((100 * state.fattyMealFactor).formatted() + " %")
+                    Text(state.fattyMealFactor.formatted(.wholePercent))
                         .valueStyle()
                     Text("=")
                         .operatorStyle()
@@ -717,7 +717,7 @@ struct PopupView: View {
                         Text(insulinFormatter(state.wholeCalc)).valueStyle()
                         Text("×")
                             .operatorStyle()
-                        Text((100 * state.fraction).formatted() + " %")
+                        Text(state.fraction.formatted(.wholePercent))
                             .valueStyle()
                         Text(")")
                             .operatorStyle()
@@ -901,6 +901,25 @@ struct PopupView: View {
                     }
                     .secondaryStyle()
                 }
+            }
+
+            // What the algorithm itself asked for, shown because open loop never enacts it
+            if state.algorithmSuggestedBolus > 0 {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(state.dosingMode.displayName, systemImage: state.dosingMode.icon)
+                            .font(.subheadline)
+                        Text("Trio would give").secondaryStyle()
+                    }
+                    Spacer()
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(insulinFormatter(state.algorithmSuggestedBolus, .down, true))
+                            .font(.headline)
+                        Text("U").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
 
             // Recommended Bolus card with accent-colored background

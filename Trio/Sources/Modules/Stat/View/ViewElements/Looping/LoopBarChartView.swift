@@ -34,11 +34,11 @@ struct LoopBarChartView: View {
                 }
             }
             .chartXAxis {
-                AxisMarks(position: .bottom) { value in
+                AxisMarks(preset: .aligned, position: .bottom) { value in
                     if let percentage = value.as(Double.self) {
                         if selectedInterval != .today {
-                            AxisValueLabel {
-                                Text("\(Int(percentage))%")
+                            AxisValueLabel(anchor: .top) {
+                                Text((percentage / 100).formatted(.wholePercent))
                                     .font(.footnote)
                             }
                         }
@@ -62,6 +62,7 @@ struct LoopBarChartView: View {
                 return "\(data.count) " + String(localized: "Loops")
             case .month,
                  .total,
+                 .twoWeeks,
                  .week:
                 return "\(data.count) " + String(localized: "Loops per Day")
             }
@@ -73,6 +74,7 @@ struct LoopBarChartView: View {
                 return "\(data.count) " + String(localized: "Readings")
             case .month,
                  .total,
+                 .twoWeeks,
                  .week:
                 return "\(data.count) " + String(localized: "Readings per Day")
             }
